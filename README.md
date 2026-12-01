@@ -2,7 +2,7 @@
 
 > Meta-learning as a principle for human-like visual representations
 
-**Note.** This branch holds the code of the first submission of the paper. Its derived artifacts were distributed with DataLad and OSF. This route was unreliable and is no longer maintained, so `datalad get` can fail. The current code is on the `main` branch, and its data are in the Hugging Face dataset [`candemircan/metalign`](https://huggingface.co/datasets/candemircan/metalign).
+**Note.** This branch holds the code of the first submission of the paper. Its derived artifacts were distributed with DataLad and OSF. This route was unreliable, so we removed it, and `datalad get` no longer works. The current code is on the `main` branch, and its data are in the Hugging Face dataset [`candemircan/metalign`](https://huggingface.co/datasets/candemircan/metalign).
 
 `metalign` trains a causal transformer on visual features from pretrained vision models and sparse autoencoders. The model performs online category and reward learning, and its learned representations are compared against human behavioral benchmarks and fMRI responses. The repository contains the model code, experiment scripts, configs, and DataLad-tracked derived artifacts needed to reproduce the main analyses.
 
