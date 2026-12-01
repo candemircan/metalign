@@ -1,5 +1,4 @@
 import string
-import sys
 from pathlib import Path
 
 import h5py
@@ -11,9 +10,6 @@ from groupBMC import GroupBMC
 from matplotlib.patches import FancyBboxPatch, Rectangle
 from matplotlib.ticker import FormatStrFormatter
 from PIL import Image
-
-sys.path.insert(0, str(Path(__file__).parent))
-from plot_evals import get_noise_ceilings
 
 
 def get_3way_pxp():
@@ -240,7 +236,6 @@ def plot_image_rows(fig, gs, image_paths, feature_configs):
 
 def main():
     summary = get_summary_data()
-    noise_ceilings = get_noise_ceilings()
     pxp_main = get_3way_pxp()
     colors = [c['color'] for c in plt.rcParams['axes.prop_cycle']]
     c_meta, c_raw, c_midsae = colors[1], colors[2], colors[3]
@@ -280,8 +275,6 @@ def main():
         ax = fig.add_subplot(gs[1, col])
         mask = (summary.dataset == ds) & (summary.subset == sub)
         df = summary[mask]
-        nc = noise_ceilings.get((ds, sub))
-        nc = nc if (nc is not None and not np.isnan(nc)) else None
 
         y = np.arange(len(backbones))
         main_means, main_sems = [], []
@@ -293,7 +286,6 @@ def main():
                     means.append(0); sems.append(0)
                     continue
                 m, s = row.meta_r2_mean.values[0], row.meta_r2_sem.values[0]
-                if nc is not None: m, s = m / nc, s / nc
                 means.append(m); sems.append(s)
 
             ax.barh(y + (i - 1) * w, means, w, xerr=sems, capsize=3, alpha=0.8,

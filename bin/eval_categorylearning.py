@@ -6,11 +6,15 @@ import numpy as np
 import pandas as pd
 import torch
 from fastcore.script import call_parse
-from scipy.optimize import minimize
-from scipy.special import softmax
-from tqdm import tqdm
+from joblib import Parallel, delayed, parallel_config
+from scipy.spatial.distance import pdist
 
-from metalign.cognitive_model import CategoryLearner
+from metalign.cognitive_model import (
+    GP_GAMMAS,
+    GP_NOISES,
+    gp_choice_nll,
+    gp_class_values,
+)
 from metalign.data import Things, load_backbone
 from metalign.model import get_model
 from metalign.utils import fix_state_dict
@@ -28,28 +32,52 @@ def _load_model_reps(ckpt_path, backbone_reps):
     return model.encode(x)
 
 
-def fit_temperature(logits, y):
-    "Fit temperature parameter to minimize NLL of choices"
-    def nll(log_temp):
-        temp = np.exp(log_temp)
-        probs = softmax(logits / temp, axis=1)
-        eps = 1e-15
-        probs = np.clip(probs, eps, 1 - eps)
-        return -np.mean(np.log(probs[np.arange(len(y)), y]))
+def _learning_setup(experiment_name, backbone_name):
+    """Reps, human data, image indices and kernel distance units for the two learning tasks.
 
-    res = minimize(nll, x0=[0.0], method='L-BFGS-B', bounds=[(-4.6, 4.6)])
-    return np.exp(res.x[0])
+    Returns:
+        reps (dict): base, meta (the experiment model) and, for a setup other than main, main reps of the THINGS images, each (image, feature)
+        dfs (dict): human trials of the reward and category tasks
+        idx (dict): THINGS image index of every trial, reward (trial, option) and category (trial,)
+        scale (dict): per rep, the median pairwise Euclidean distance over 2,000 images that appear in neither task
+    """
+    best_models = json.load(open(Path("data/checkpoints") / "best_models.json"))
+    backbone_dict = json.load(open(Path("data/backbone_reps") / "backbones.json"))
+    base = load_backbone(f"data/backbone_reps/things_{backbone_dict[backbone_name]}.h5")
+    reps = dict(base=base, meta=_load_model_reps(best_models[f"[{experiment_name}]"][backbone_name], base))
+    if experiment_name != "main": reps["main"] = _load_model_reps(best_models["[main]"][backbone_name], base)
+    reps = {k: (v.numpy() if hasattr(v, "numpy") else v).astype(np.float64) for k, v in reps.items()}
 
-def compute_nll(logits, y, temp):
-    "Compute per-trial NLL given logits, choices, and temperature"
-    probs = softmax(logits / temp, axis=1)
-    eps = 1e-15
-    probs = np.clip(probs, eps, 1 - eps)
-    return -np.log(probs[np.arange(len(y)), y])
+    imgs = {str(x): i for i, x in enumerate(Things().images)}
+    dfs = {t: pd.read_csv(f"data/external/{t}_learning.csv") for t in ("reward", "category")}
+    loc = lambda df, col: np.array([imgs[f"data/external/THINGS/{o.split('stimuli/')[-1]}"] for o in df[col]])
+    idx = dict(reward=np.stack([loc(dfs["reward"], "left_image"), loc(dfs["reward"], "right_image")], axis=1), category=loc(dfs["category"], "image"))
+    held = np.setdiff1d(np.arange(len(imgs)), np.concatenate([i.ravel() for i in idx.values()]))
+    sub = np.random.default_rng(0).choice(held, 2000, replace=False)
+    return reps, dfs, idx, {k: np.median(pdist(v[sub])) for k, v in reps.items()}
+
+def _save_trials(df, reps, nlls, output_file):
+    "Write per-trial NLLs, in the trial order of `df`: `nlls` holds one array (trial,) per participant x rep, participants outermost"
+    pids, n = df.participant.unique(), len(reps)
+    trial_df = pd.concat([pd.DataFrame(dict(participant_id=pid, **{f"{k}_nll": v for k, v in zip(reps, nlls[i * n:(i + 1) * n])})) for i, pid in enumerate(pids)], ignore_index=True)
+    trial_df.to_hdf(output_file, key='trials', mode='w')
+    print(f"Saved {len(trial_df)} trials to {output_file}")
+
+def _nll(x, y, c, scale):
+    """Per-trial NLL of one participant's choices under the GP learner.
+
+    GP classifier with a logistic likelihood (Rasmussen & Williams 2006, section 3.4, https://gaussianprocess.org/gpml/), with the signal variance on the inverse of the noise-ratio grid.
+
+    x (np.ndarray): inputs (trial, feature)
+    y (np.ndarray): binary labels (trial,)
+    c (np.ndarray): binary choices (trial,)
+    scale (float): divisor of the Euclidean distance
+    """
+    return gp_choice_nll(gp_class_values(x, y, GP_GAMMAS, 1 / GP_NOISES, scale), c)
 
 @call_parse
 def main(
-    experiment_name: str, # One of main, raw, midsae, static_linear, 8heads, 32heads, mlp, wd, lstm, 2layers
+    experiment_name: str, # a key of best_models.json without brackets, e.g. main, tefull, midsae
     backbone_name: str, # clip, siglip2, dinov3, or mae
     force: bool = False
 ):
@@ -64,68 +92,10 @@ def main(
         print(f"Output for {file_name} already exists, use --force to overwrite")
         return
 
-    best_models = json.load(open(Path("data/checkpoints") / "best_models.json"))
-    backbone_dict = json.load(open(Path("data/backbone_reps") / "backbones.json"))
-    things_reps = f"data/backbone_reps/things_{backbone_dict[backbone_name]}.h5"
-
-    human_data = pd.read_csv("data/external/category_learning.csv")
-    backbone_reps = load_backbone(things_reps)
-
-    # Load experiment model reps
-    exp_reps = _load_model_reps(best_models[f"[{experiment_name}]"][backbone_name], backbone_reps)
-
-    # Baseline: backbone always, plus main-model for ablations
-    base_reps = backbone_reps
-    main_reps = None if experiment_name == "main" else _load_model_reps(best_models["[main]"][backbone_name], backbone_reps)
-
-    imgs = [str(x) for x in Things().images]
-    trial_rows = []
-
-    for participant in tqdm(human_data.participant.unique()):
-        participant_data = human_data[human_data.participant == participant]
-        images = participant_data["image"].tolist()
-        images = [f"data/external/THINGS/{image.split('stimuli/')[-1]}" for image in images]
-        img_locs = [imgs.index(image) for image in images]
-        human_choices = participant_data["choice"].values
-        true_labels = participant_data.true_category_binary.values
-
-        X_base = base_reps[img_locs].numpy() if hasattr(base_reps, 'numpy') else base_reps[img_locs]
-        # Fit base model
-        base_learner = CategoryLearner().fit(X_base, true_labels)
-        base_probs = base_learner.values
-        base_logits = np.log(np.clip(base_probs, 1e-15, 1-1e-15))
-
-        # Fit temperature for base (minimize NLL of human choices)
-        temp_base = fit_temperature(base_logits, human_choices)
-        base_nlls = compute_nll(base_logits, human_choices, temp_base)
-
-        # Fit main model (if ablation)
-        main_nlls = None
-        if main_reps is not None:
-            X_main = main_reps[img_locs].numpy()
-            main_learner = CategoryLearner().fit(X_main, true_labels)
-            main_probs = main_learner.values
-            main_logits = np.log(np.clip(main_probs, 1e-15, 1-1e-15))
-            temp_main = fit_temperature(main_logits, human_choices)
-            main_nlls = compute_nll(main_logits, human_choices, temp_main)
-
-        # Fit experiment model
-        X_exp = exp_reps[img_locs].numpy()
-        exp_learner = CategoryLearner().fit(X_exp, true_labels)
-        exp_probs = exp_learner.values
-        exp_logits = np.log(np.clip(exp_probs, 1e-15, 1-1e-15))
-
-        # Fit temperature for experiment (minimize NLL of human choices)
-        temp_exp = fit_temperature(exp_logits, human_choices)
-        meta_nlls = compute_nll(exp_logits, human_choices, temp_exp)
-
-        # Save trial-level data
-        for i in range(len(human_choices)):
-            row = {'participant_id': participant, 'base_nll': base_nlls[i], 'meta_nll': meta_nlls[i]}
-            if main_nlls is not None: row['main_nll'] = main_nlls[i]
-            trial_rows.append(row)
-
-    # Save trial-level results
-    trial_df = pd.DataFrame(trial_rows)
-    trial_df.to_hdf(output_file, key='trials', mode='w')
-    print(f"Saved {len(trial_df)} trials to {output_file}")
+    reps, dfs, idx, scale = _learning_setup(experiment_name, backbone_name)
+    df, idx = dfs["category"], idx["category"]
+    ms = [(df.participant == pid).values for pid in df.participant.unique()]
+    # one BLAS thread per worker, so the workers do not oversubscribe the allocated CPUs
+    with parallel_config(backend="loky", inner_max_num_threads=1):
+        nlls = Parallel(n_jobs=-1)(delayed(_nll)(v[idx[m]], df.true_category_binary.values[m], df.choice.values[m], scale[k]) for m in ms for k, v in reps.items())
+    _save_trials(df, reps, nlls, output_file)

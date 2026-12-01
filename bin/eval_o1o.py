@@ -11,7 +11,7 @@ from tqdm import tqdm
 from metalign.cognitive_model import softmax_cv_trial_metrics
 from metalign.data import load_backbone, prepare_levels, prepare_things_spose
 from metalign.model import get_model
-from metalign.utils import fix_state_dict
+from metalign.utils import encode, fix_state_dict
 
 _ = torch.set_grad_enabled(False)
 warnings.filterwarnings('ignore')
@@ -98,8 +98,11 @@ def main(
     else:
         raise ValueError(f"Unknown dataset: {dataset}")
 
-    # Load experiment model reps
-    exp_reps = _load_model_reps(best_models[f"[{experiment_name}]"][backbone_name], backbone_reps)
+    # Load experiment model reps; saedirect is the CLIP task SAE's own latents, one backbone-independent reference, so it always encodes CLIP reps (as in eval_brain_rsa.py)
+    if experiment_name == "saedirect":
+        clip_reps = (prepare_things_spose if dataset == 'things' else prepare_levels)(load_backbone(f"data/backbone_reps/{dataset}_{backbone_dict['clip']}.h5"), return_tensors="np")[0]
+        exp_reps = torch.from_numpy(encode(clip_reps, "saedirect", "clip"))
+    else: exp_reps = _load_model_reps(best_models[f"[{experiment_name}]"][backbone_name], backbone_reps)
 
     # Baseline: backbone always, plus main-model for ablations
     base_reps = backbone_reps

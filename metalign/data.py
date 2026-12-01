@@ -2,8 +2,10 @@
 common datasets and processing utils  used throughout the project
 """
 
-__all__ = ["ImageDataset", "Things", "Coco", "h5_to_np", "FunctionDataset", "prepare_things_spose", "load_backbone", "Levels", "prepare_levels", "DATASET_MAKERS"]
+__all__ = ["ImageDataset", "Things", "Coco", "ImageNet", "Laion", "h5_to_np", "count_removed_latents", "FunctionDataset", "prepare_things_spose", "load_backbone", "Levels", "prepare_levels", "DATASET_MAKERS"]
 
+import json
+import os
 import pickle
 from pathlib import Path
 
@@ -13,7 +15,13 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
-from .constants import NUM_COCO_TRAIN_IMAGES, NUM_THINGS_CATEGORIES, NUM_THINGS_IMAGES
+from .constants import (
+    NUM_COCO_TRAIN_IMAGES,
+    NUM_IMAGENET_TRAIN_IMAGES,
+    NUM_IMAGENET_VAL_IMAGES,
+    NUM_THINGS_CATEGORIES,
+    NUM_THINGS_IMAGES,
+)
 
 
 def h5_to_np(features_path: Path,
@@ -24,7 +32,7 @@ def h5_to_np(features_path: Path,
     Convert features from h5 file to numpy array.
 
     Handles two formats:
-    1. Sparse SAE format with activations and indices (original behavior)
+    1. Sparse SAE format with activations and indices
     2. Dense raw activations format where each image is stored directly under numeric keys
 
     For sparse format, features are sparse over observations but high dimensional.
@@ -66,7 +74,7 @@ def h5_to_np(features_path: Path,
         if first_key in features_h5:
             first_item = features_h5[first_key]
             if isinstance(first_item, h5py.Group) and "activations" in first_item and "indices" in first_item:
-                # sparse format - original behavior
+                # sparse format
                 indices = []
                 for k in features_h5.keys():
                     indices.extend(features_h5[k]["indices"][:].tolist())
@@ -100,6 +108,30 @@ def h5_to_np(features_path: Path,
 
     if return_col_indices: return activations, col_indices
     return activations
+
+
+def count_removed_latents(features_path: Path, min_nonzero: int = 120) -> tuple[int, int]:
+    """Columns dropped by the non-zero-count filter for one feature file, read without densifying.
+
+    Args:
+        features_path: Path to the h5 feature file.
+        min_nonzero: Columns with fewer non-zero activations than this are dropped.
+
+    Returns:
+        (removed, total) column counts.
+    """
+    with h5py.File(features_path, 'r') as f:
+        first = f[str(0)]
+        if isinstance(first, h5py.Group) and "activations" in first and "indices" in first:
+            idx = np.concatenate([f[k]["indices"][:] for k in f.keys()]) if len(f) else np.array([], dtype=np.int64)
+            total = int(idx.max()) + 1 if idx.size else 0
+            counts = np.bincount(idx.astype(np.int64), minlength=total)
+        else:
+            keys = sorted(int(k) for k in f.keys() if k.isdigit())
+            total = f[str(keys[0])].shape[0]
+            counts = np.zeros(total, dtype=np.int64)
+            for k in keys: counts += f[str(k)][:] != 0
+    return int((counts < min_nonzero).sum()), total
 
 
 class ImageDataset(Dataset):
@@ -155,6 +187,17 @@ class Coco(ImageDataset):
             test_images = sorted((root / "test2017").glob("*.jpg"))
             self.images = val_images + test_images
 
+class ImageNet(ImageDataset):
+    """
+    ImageNet-1k, the corpus sparse autoencoders are fit on. The val split is held out to check for memorisation.
+
+    The images are expected in the format `data/external/imagenet/{split}/{synset}/{image}.JPEG`, which matches the layout `bin/get_data.sh` produces.
+    """
+
+    def __init__(self, root: Path = Path("data/external/imagenet"), split: str = "train", transform=None):
+        total_images = NUM_IMAGENET_TRAIN_IMAGES if split == "train" else NUM_IMAGENET_VAL_IMAGES
+        super().__init__(root=root / split, glob_pattern="*/*.JPEG", total_images=total_images, transform=transform)
+
 class Levels(ImageDataset):
     """
     This is an odd-one-out similarity dataset that uses a subset of the ImageNet dataset.
@@ -205,10 +248,12 @@ class Levels(ImageDataset):
 class FunctionDataset(Dataset):
     "episode-based dataset for given features, optimized for DataLoader usage."
     def __init__(self, inputs: np.ndarray, features_path: Path,
-                 seq_len: int = 120, min_nonzero: int = 120, train_dims: list = None, epoch_size: int = None, episodes_per_dim: int = None):
+                 seq_len: int = 120, min_nonzero: int = 120, train_dims: list = None, epoch_size: int = None, episodes_per_dim: int = None,
+                 n_task_dims: int = None, dim_seed: int = 0):
         X = torch.tensor(inputs, dtype=torch.float32)
 
-        Y = torch.from_numpy(h5_to_np(features_path, min_nonzero=min_nonzero))
+        Y_np, col_indices = h5_to_np(features_path, min_nonzero=min_nonzero, return_col_indices=True)
+        Y = torch.from_numpy(Y_np)
 
         self.X, self.Y = X, Y
         self.feature_dim = self.X.shape[1]
@@ -230,8 +275,19 @@ class FunctionDataset(Dataset):
         # pre-compute medians for dense features to avoid repeated computation
         if not self.is_sparse: self.medians = torch.median(self.Y, dim=0).values
 
-        self.train_dims = train_dims if train_dims is not None else list(range(self.num_functions))
-            
+        if train_dims is not None:    self.train_dims = train_dims
+        elif n_task_dims is not None: self.train_dims = self._subsample_dims(n_task_dims, dim_seed)
+        else:                         self.train_dims = list(range(self.num_functions))
+
+    def _subsample_dims(self, n: int, seed: int) -> list:
+        """Positions of a seed-reproducible subset of `n` task dimensions.
+
+        Args:
+            n: Number of task dimensions to keep.
+            seed: RNG seed; equal seeds give equal subsets.
+        """
+        return np.sort(np.random.default_rng(seed).choice(self.num_functions, size=n, replace=False)).tolist()
+
     def __len__(self):
         if self.episodes_per_dim is not None: return len(self.train_dims) * self.episodes_per_dim
         if self.epoch_size is not None: return self.epoch_size
@@ -450,10 +506,42 @@ def prepare_levels(
     return X, trials
 
 
+class Laion(Dataset):
+    """LAION-fMRI shared stimulus images, from the laion_fmri package HDF5, in sorted image-name order.
+
+    Requires the stimulus images downloaded locally (`download_stimuli()`). The image-name order is written
+    to `names_out` so a downstream feature file (rows in this order) maps back to image names.
+    """
+    def __init__(self, transform=None, names_out: Path = Path("data/backbone_reps/laion_image_names.json")):
+        import laion_fmri
+        stim = laion_fmri.load_stimuli()
+        self.names = sorted(stim.images.names())
+        stim.close()
+        self.transform = transform
+        names_out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = names_out.with_suffix(f".json.{os.getpid()}.tmp")     # per-process tmp: concurrent extractors don't clobber
+        json.dump(self.names, open(tmp, "w")); tmp.replace(names_out)
+        self._images = None  # opened lazily per worker; the HDF5 handle is not picklable
+
+    def _imgs(self):
+        if self._images is None:
+            import laion_fmri
+            self._images = laion_fmri.load_stimuli().images
+        return self._images
+
+    def __len__(self): return len(self.names)
+
+    def __getitem__(self, idx):
+        img = self._imgs().get(self.names[idx], as_displayed=True).convert("RGB")
+        return self.transform(img) if self.transform is not None else img
+
+
 DATASET_MAKERS = {
     'things':   lambda **kwargs: Things(transform=kwargs['transform']),
     'coco':     lambda **kwargs: Coco(train=kwargs['split']=='train', transform=kwargs['transform']),
     'levels':   lambda **kwargs: Levels(transform=kwargs['transform']),
+    'imagenet': lambda **kwargs: ImageNet(split=kwargs['split'], transform=kwargs['transform']),
+    'laion':    lambda **kwargs: Laion(transform=kwargs['transform']),
 }
 
 
@@ -743,10 +831,47 @@ if __name__ == "__main__":
                 f.create_dataset(str(i), data=dummy_reps[i])
         
         loaded_reps = load_backbone(str(backbone_path))
-        
+
         assert np.array_equal(loaded_reps, dummy_reps)
         assert loaded_reps.shape == (3, 768)
         assert loaded_reps.dtype == np.float32
+
+    def test_function_dataset_subsample_dims(tmp_path: Path):
+        """Exact-count, seed-reproducible task-dimension subsampling."""
+        inputs = np.random.rand(100, 10).astype(np.float32)
+        features_path = tmp_path / "features_40.h5"
+        dense = np.random.rand(100, 40).astype(np.float32)
+        with h5py.File(features_path, 'w') as f:
+            for i in range(100): f.create_dataset(str(i), data=dense[i])
+
+        ds    = FunctionDataset(inputs=inputs, features_path=features_path, seq_len=20, epoch_size=50, min_nonzero=1, n_task_dims=12, dim_seed=0)
+        same  = FunctionDataset(inputs=inputs, features_path=features_path, seq_len=20, epoch_size=50, min_nonzero=1, n_task_dims=12, dim_seed=0)
+        other = FunctionDataset(inputs=inputs, features_path=features_path, seq_len=20, epoch_size=50, min_nonzero=1, n_task_dims=12, dim_seed=1)
+        assert len(ds.train_dims) == 12
+        assert ds.train_dims == same.train_dims
+        assert ds.train_dims != other.train_dims
+
+    def test_count_removed_latents(tmp_path: Path):
+        """Count columns dropped by the min_nonzero filter, per feature file."""
+        sparse_fp = tmp_path / "sparse_counts.h5"
+        with h5py.File(sparse_fp, 'w') as f:
+            for i in range(3):
+                g = f.create_group(str(i))
+                g.create_dataset("activations", data=[1.0, 2.0])
+                g.create_dataset("indices", data=[0, i + 1])   # col 0 hits every image; cols 1,2,3 once each
+
+        removed, total = count_removed_latents(sparse_fp, min_nonzero=2)
+        print(f"{sparse_fp.name}: removed {removed} / {total} columns (min_nonzero=2)")
+        assert (total, removed) == (4, 3)
+
+        dense_fp = tmp_path / "dense_counts.h5"
+        dense = np.array([[1, 0, 3, 4], [5, 0, 7, 8], [9, 0, 11, 0]], dtype=np.float32)
+        with h5py.File(dense_fp, 'w') as f:
+            for i in range(3): f.create_dataset(str(i), data=dense[i])
+
+        removed, total = count_removed_latents(dense_fp, min_nonzero=3)
+        print(f"{dense_fp.name}: removed {removed} / {total} columns (min_nonzero=3)")
+        assert (total, removed) == (4, 2)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
@@ -768,6 +893,8 @@ if __name__ == "__main__":
         test_h5_to_np_dense_format_with_filtering(tmp_path)
         test_function_dataset_sparse(tmp_path)
         test_function_dataset_dense(tmp_path)
+        test_function_dataset_subsample_dims(tmp_path)
+        test_count_removed_latents(tmp_path)
         test_load_backbone_standard_format(tmp_path)
         test_load_backbone_sae_raw_format(tmp_path)
 

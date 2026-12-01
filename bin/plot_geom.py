@@ -1,32 +1,59 @@
 """Generate Figure 5: t-SNE visualizations and class separation analysis."""
 from pathlib import Path
 
+import h5py
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
 import torch
 from matplotlib.patches import Patch
+from matplotlib.ticker import MultipleLocator
 from scipy.spatial import procrustes
 from sklearn.manifold import TSNE
 from tqdm import tqdm
 
 from metalign.data import Things, load_backbone, prepare_things_spose
-from metalign.model import Transformer
-from metalign.utils import calc_cka, calc_class_separation, fix_state_dict
+from metalign.model import get_model
+from metalign.utils import (
+    calc_cka,
+    calc_class_separation,
+    calc_within_category_discriminability,
+    cka_null_draws,
+    fix_state_dict,
+)
 
-MODEL_MAP = {"clip": "CLIP", "dinov3": "DINOv3", "mae": "MAE", "siglip2": "SigLIP2"}
 ORDER = ["SigLIP2", "MAE", "DINOv3", "CLIP"]
 
 BACKBONES = {
     "SigLIP2": "things_vit_base_patch16_siglip_256.v2_webli.h5",
-    "DINOv3": "things_dinov3-vitb16-pretrain-lvd1689m.h5",
+    "DINOv3": "things_vit_base_patch16_dinov3.lvd1689m.h5",
     "MAE": "things_webssl_mae300m_full2b_224.h5",
     "CLIP": "things_CLIP-ViT-B-32-DataComp.XL-s13B-b90K_sae-top_k-64-cls_only-layer_11-hook_resid_post_raw.h5"
 }
 
 CATEGORY_COLUMNS = ["animal", "clothing", "food", "furniture", "musical instrument",
                     "sports equipment", "vehicle", "body part", "plant"]
+
+# reference points on the CKA panel. label -> setup, resolving data/checkpoints/[<setup>]_<backbone>.
+# `None` is the encoder features directly; the baseline checkpoints come from bin/fit_baselines.py.
+CKA_SETUPS = {"base": None, "meta-learned": "main", "te-full": "tefull",
+              "SAE latents": "saedirect", "linear probe": "probe", "nearest concept": "nearestconcept",
+              "PCA": "pca", "whitening": "whiten", "random projection": "randproj"}
+
+# "SAE latents" come straight from the task SAE's stored THINGS activations, so the DINOv3 SAE (clsavg input,
+# not the DINOv3 eval reps) can be included alongside the CLIP SAE.
+SAE_LATENTS = {"CLIP": "things_sae-top_k-64-cls_only-layer_11-hook_resid_post.h5",
+               "DINOv3": "things_dinov3-sae-top_k-64-clsavg-layer_11.h5"}
+N_LATENTS = 49152
+
+# t-SNE is qualitative only; the Methods of the paper report these parameters.
+TSNE_PARAMS = dict(n_components=2, perplexity=30, learning_rate="auto", init="pca", max_iter=1000, random_state=1234)
+
+# CKA null of spectrum-matched random projections. The draws are taken at run time from a seeded pool
+# (one CKA value per draw) that bin/build_cka_null.py saves to data/cache/cka_null_<backbone>.npy.
+N_NULL_DRAWS = 100
+NULL_SEED = 0
 
 N_BOOTSTRAP = 100
 
@@ -42,12 +69,78 @@ def bootstrap_class_sep(X, y, n=N_BOOTSTRAP, desc="bootstrap class_sep"):
     return results
 
 def bootstrap_cka(X, spose, n=N_BOOTSTRAP):
-    "Bootstrap CKA by resampling observations — batched"
-    N = X.shape[1]
-    idx = torch.randint(0, N, (n, N))
-    X_boot = X[:, idx].squeeze(0)       # (n, N, features)
-    spose_boot = spose[:, idx].squeeze(0)
-    return calc_cka(X_boot, spose_boot).tolist()
+    "Bootstrap CKA by resampling observations — one draw at a time so high-dim setups fit in memory"
+    X, spose = X.squeeze(0), spose.squeeze(0)       # (N, features), (N, k)
+    N = X.shape[0]
+    return [calc_cka(X[idx].unsqueeze(0), spose[idx].unsqueeze(0)).item()
+            for idx in (torch.randint(0, N, (N,)) for _ in range(n))]
+
+def bootstrap_within(X, fine, coarse, n=N_BOOTSTRAP, desc="bootstrap within"):
+    "Bootstrap within-category discriminability by resampling observations"
+    N = X.shape[0]
+    results = []
+    for _ in tqdm(range(n), desc=desc):
+        idx = torch.randint(0, N, (N,))
+        results.append(calc_within_category_discriminability(X[idx], fine[idx], coarse[idx]))
+    return results
+
+def top_up_cka(df_cka):
+    """Add the CKA_SETUPS rows that a cached frame lacks.
+
+    A setup whose checkpoint is absent is skipped, so a cache can be filled in as setups finish training.
+    "SAE latents" is only defined for the backbones in SAE_LATENTS.
+
+    Args:
+        df_cka (pd.DataFrame): cached CKA draws with columns model, type, cka.
+
+    Returns:
+        pd.DataFrame: the input plus the missing bootstrap draws.
+    """
+    have = set(map(tuple, df_cka[["model", "type"]].drop_duplicates().values))
+    rows = {"model": [], "type": [], "cka": []}
+    for backbone in ORDER:
+        spose = None
+        for label, setup in CKA_SETUPS.items():
+            if (backbone, label) in have: continue
+            if setup == "saedirect" and backbone not in SAE_LATENTS: continue
+            if setup not in (None, "saedirect") and not Path(f"data/checkpoints/[{setup}]_{backbone.lower()}/model.pt").exists(): continue
+            if spose is None: category_reps, spose = prepare_things_spose(load_backbone(f"data/backbone_reps/{BACKBONES[backbone]}"))
+            reps_s = sae_category_latents(SAE_LATENTS[backbone]) if setup == "saedirect" else encode_setup(category_reps, setup, backbone)
+            rows["model"].extend([backbone] * N_BOOTSTRAP)
+            rows["type"].extend([label] * N_BOOTSTRAP)
+            rows["cka"].extend(bootstrap_cka(reps_s.unsqueeze(0), spose.unsqueeze(0)))
+            print(f"cka top-up: {backbone} {label}")
+    return pd.concat([df_cka, pd.DataFrame(rows)], ignore_index=True) if rows["model"] else df_cka
+
+def save_cache(cache_file, df_fine, df_coarse, df_within, df_cka):
+    "Write the four metric frames to the npz cache."
+    np.savez_compressed(cache_file,
+                       fine_model=df_fine['model'].values, fine_type=df_fine['type'].values, fine_r2=df_fine['r2'].values,
+                       coarse_model=df_coarse['model'].values, coarse_type=df_coarse['type'].values, coarse_r2=df_coarse['r2'].values,
+                       within_model=df_within['model'].values, within_type=df_within['type'].values, within_r2=df_within['r2'].values,
+                       cka_model=df_cka['model'].values, cka_type=df_cka['type'].values, cka_cka=df_cka['cka'].values)
+
+def load_setup(checkpoint_path):
+    "Load a saved checkpoint (meta-learner or baseline) via get_model"
+    checkpoint = torch.load(checkpoint_path, weights_only=False)
+    m = get_model(checkpoint['config'])
+    m.load_state_dict(fix_state_dict(checkpoint['state_dict']))
+    m.eval()
+    return m
+
+def encode_setup(x, setup, backbone):
+    "Encode reps through a setup's checkpoint; setup None returns the encoder features unchanged"
+    if setup is None: return x
+    return load_setup(f"data/checkpoints/[{setup}]_{backbone.lower()}/model.pt").encode(x)
+
+def sae_category_latents(h5_name):
+    "Dense task-SAE latents of the first image per THINGS category, in unique_id order (categories, latents)"
+    parents = [p.parent.name for p in sorted(Path("data/external/THINGS").glob("*/*.jpg"))]
+    idx = [parents.index(u.strip()) for u in open("data/external/unique_id.txt")]
+    out = torch.zeros(len(idx), N_LATENTS)
+    with h5py.File(f"data/sae/{h5_name}") as f:
+        for r, k in enumerate(idx): out[r, f[str(k)]["indices"][:]] = torch.from_numpy(f[str(k)]["activations"][:])
+    return out
 
 def load_metalign_reps(backbone_path, checkpoint_path):
     "Load backbone reps and transform through MetAlign model"
@@ -55,10 +148,7 @@ def load_metalign_reps(backbone_path, checkpoint_path):
     category_reps, spose = prepare_things_spose(reps)
     reps = torch.from_numpy(reps)
 
-    checkpoint = torch.load(checkpoint_path, weights_only=False)
-    m = Transformer(c=checkpoint['config'])
-    m.load_state_dict(fix_state_dict(checkpoint['state_dict']))
-    m.eval()
+    m = load_setup(checkpoint_path)
 
     return reps, m.encode(reps), category_reps, m.encode(category_reps), spose
 
@@ -79,8 +169,14 @@ def compute_metrics():
     label_map = {label: idx for idx, label in enumerate(sorted(set(imgs)))}
     labels = torch.tensor([label_map[label] for label in imgs])
 
+    # per-image coarse category membership, via the unique_id order that md_array is aligned to (prepare_things_spose)
+    unique_ids = [line.strip() for line in open("data/external/unique_id.txt")]
+    uid_to_cat = dict(zip(unique_ids, md_array))
+    img_cat = torch.stack([uid_to_cat[c] for c in imgs])
+
     class_sep_fine = {"model": [], "type": [], "r2": []}
     class_sep_coarse = {"model": [], "type": [], "r2": []}
+    within_rows = {"model": [], "type": [], "r2": []}
     cka_rows = {"model": [], "type": [], "cka": []}
 
     for backbone_name, backbone_file in BACKBONES.items():
@@ -97,24 +193,96 @@ def compute_metrics():
             class_sep_fine["type"].extend([m] * N_BOOTSTRAP)
             class_sep_fine["r2"].extend(b)
 
-        # Bootstrap coarse-grained class separation
-        coarse_base = bootstrap_class_sep(category_reps, md_array, desc=f"{backbone_name} coarse base")
-        coarse_meta = bootstrap_class_sep(metalign_category_reps, md_array, desc=f"{backbone_name} coarse meta")
+        # Bootstrap coarse-grained (between-category) class separation over the concepts with exactly one category:
+        # uncategorised concepts add to the total but not the within-class sum, and multi-category ones count twice in it
+        one = md_array.sum(1) == 1
+        coarse_base = bootstrap_class_sep(category_reps[one], md_array[one], desc=f"{backbone_name} coarse base")
+        coarse_meta = bootstrap_class_sep(metalign_category_reps[one], md_array[one], desc=f"{backbone_name} coarse meta")
         for b, m in [(coarse_base, "base"), (coarse_meta, "meta-learned")]:
             class_sep_coarse["model"].extend([backbone_name] * N_BOOTSTRAP)
             class_sep_coarse["type"].extend([m] * N_BOOTSTRAP)
             class_sep_coarse["r2"].extend(b)
 
-        # Bootstrap CKA between category reps and Hebart et al.
-        spose_b = spose.unsqueeze(0)
-        cka_base = bootstrap_cka(category_reps.unsqueeze(0), spose_b)
-        cka_meta = bootstrap_cka(metalign_category_reps.unsqueeze(0), spose_b)
-        for b, m in [(cka_base, "base"), (cka_meta, "meta-learned")]:
-            cka_rows["model"].extend([backbone_name] * N_BOOTSTRAP)
-            cka_rows["type"].extend([m] * N_BOOTSTRAP)
-            cka_rows["cka"].extend(b)
+        # within-category discriminability, reported separately from class separation
+        within_base = bootstrap_within(reps, labels, img_cat, desc=f"{backbone_name} within base")
+        within_meta = bootstrap_within(metalign_reps, labels, img_cat, desc=f"{backbone_name} within meta")
+        for b, m in [(within_base, "base"), (within_meta, "meta-learned")]:
+            within_rows["model"].extend([backbone_name] * N_BOOTSTRAP)
+            within_rows["type"].extend([m] * N_BOOTSTRAP)
+            within_rows["r2"].extend(b)
 
-    return pd.DataFrame(class_sep_fine), pd.DataFrame(class_sep_coarse), pd.DataFrame(cka_rows)
+        # CKA between each setup's reps and Hebart et al.
+        spose_b = spose.unsqueeze(0)
+        for label, setup in CKA_SETUPS.items():
+            if setup == "saedirect":
+                if backbone_name not in SAE_LATENTS: continue
+                reps_s = sae_category_latents(SAE_LATENTS[backbone_name])
+            else: reps_s = encode_setup(category_reps, setup, backbone_name)
+            cka_rows["model"].extend([backbone_name] * N_BOOTSTRAP)
+            cka_rows["type"].extend([label] * N_BOOTSTRAP)
+            cka_rows["cka"].extend(bootstrap_cka(reps_s.unsqueeze(0), spose_b))
+
+    return pd.DataFrame(class_sep_fine), pd.DataFrame(class_sep_coarse), pd.DataFrame(within_rows), pd.DataFrame(cka_rows)
+
+def plot_cka(df_cka):
+    "CKA reference points, one panel per backbone in one row, with the spectrum-matched random-projection null band."
+    order = list(CKA_SETUPS.keys())
+    c = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    # colours as in bin/plot_brain_rsa.py: base red, meta-learned purple, multitask magenta, then the controls
+    palette = dict(zip(order, [c[0], c[1], c[7], "0.45", c[2], c[3], c[4], c[5], c[6]]))
+    fig, axes = plt.subplots(1, 4, figsize=(16, 4.5), sharey=True)
+    for ax, backbone in zip(axes, ORDER):
+        # the tasks of every backbone come from the CLIP SAE, so its latents are the reference in every panel
+        sub = pd.concat([df_cka[(df_cka["model"] == backbone) & (df_cka["type"] != "SAE latents")], df_cka[(df_cka["model"] == "CLIP") & (df_cka["type"] == "SAE latents")]])
+        sns.barplot(data=sub, x="type", y="cka", order=order, hue="type", hue_order=order, palette=palette, legend=False, ax=ax, errorbar="se",
+                    alpha=0.8, edgecolor="black", linewidth=1, saturation=1)
+        draws = cka_null_draws(torch.from_numpy(np.load(f"data/cache/cka_null_{backbone.lower()}.npy")), N_NULL_DRAWS, NULL_SEED)
+        ax.axhspan(draws.quantile(0.025).item(), draws.quantile(0.975).item(), color="grey", alpha=0.25)
+        ax.set_title(backbone)
+        ax.set_xlabel(""); ax.set_ylabel("CKA with human similarity")
+        ax.set_xticks(range(len(order)), ["multitask" if t == "te-full" else t for t in order])  # te-full is the multitask model everywhere
+        ax.tick_params(axis="x", rotation=90)
+    plt.tight_layout()
+    Path("figures").mkdir(exist_ok=True)
+    for ext in ["png", "pdf", "svg"]:
+        plt.savefig(f"figures/geom_cka.{ext}", bbox_inches="tight")
+
+def plot_tradeoff(df_coarse, df_within):
+    "The between- vs within-category change of separation, and the within-category CKA with the human embedding."
+    c = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
+
+    between = df_coarse.groupby(["model", "type"])["r2"].mean().rename("between")
+    within = df_within.groupby(["model", "type"])["r2"].mean().rename("within")
+    pts = pd.concat([between, within], axis=1).reset_index()
+    for backbone in ORDER:
+        b = pts[(pts["model"] == backbone) & (pts["type"] == "base")]
+        m = pts[(pts["model"] == backbone) & (pts["type"] == "meta-learned")]
+        x, y = m["within"].item() - b["within"].item(), m["between"].item() - b["between"].item()
+        axes[0].scatter(x, y, marker="s", s=60, color=c[1], edgecolor="black", linewidth=1)
+        axes[0].annotate(backbone, (x, y), xytext=(6, 6), textcoords="offset points", fontsize=9)
+    lim = max(abs(v) for v in axes[0].get_xlim() + axes[0].get_ylim())
+    axes[0].plot([0, lim], [0, lim], color="grey", lw=0.8, ls="--")  # equal gain on both axes; above it between-category gains dominate
+    axes[0].set_xlim(-0.01, lim); axes[0].set_ylim(-0.01, lim); axes[0].set_aspect("equal")  # same scale and ticks on both axes
+    for axis in (axes[0].xaxis, axes[0].yaxis): axis.set_major_locator(MultipleLocator(0.05))
+    axes[0].axhline(0, color="k", lw=0.5); axes[0].axvline(0, color="k", lw=0.5)
+    axes[0].set_xlabel("$\\Delta$ within-category discriminability\n(meta-learned $-$ base)")
+    axes[0].set_ylabel("$\\Delta$ between-category separation\n(meta-learned $-$ base)")
+
+    f3 = pd.read_csv("data/evals/f3_within_main.csv")
+    f3 = f3[f3.metric == "cka_within"].set_index("backbone").loc[[k.lower() for k in ORDER]]
+    xb, w = np.arange(len(ORDER)), 0.38
+    axes[1].bar(xb - w / 2, f3.base, w, color=c[0], alpha=0.8, edgecolor="black", linewidth=1, label="base")
+    axes[1].bar(xb + w / 2, f3.value, w, color=c[1], alpha=0.8, edgecolor="black", linewidth=1, label="meta-learned")
+    for x, v, p in zip(xb, f3.value, f3.p_wilcoxon):
+        axes[1].text(x + w / 2, v + .005, "***" if p < 1e-3 else "**" if p < 1e-2 else "*" if p < 5e-2 else "", ha="center", fontsize=9)
+    axes[1].set_xticks(xb, ORDER); axes[1].set_ylabel("Within-category CKA\nwith human similarity embedding")
+    axes[1].legend(frameon=False, ncol=2, loc="upper center", bbox_to_anchor=(0.5, 1.12))
+    for ax, l in zip(axes, "AB"): ax.text(-0.18, 1.08, l, transform=ax.transAxes, fontsize=14, fontweight="bold", va="top", ha="right")
+    plt.tight_layout()
+    Path("figures").mkdir(exist_ok=True)
+    for ext in ["png", "pdf", "svg"]:
+        plt.savefig(f"figures/geom_tradeoff.{ext}", bbox_inches="tight")
 
 def main():
     # Load SigLIP2 for t-SNE visualization
@@ -124,10 +292,7 @@ def main():
     reps = load_backbone(backbone_path)
     category_reps, spose = prepare_things_spose(reps)
 
-    checkpoint = torch.load(ckpt_path, weights_only=False)
-    m = Transformer(c=checkpoint['config'])
-    m.load_state_dict(fix_state_dict(checkpoint['state_dict']))
-    m.eval()
+    m = load_setup(ckpt_path)
 
     metalign_reps = m.encode(category_reps).detach().cpu().numpy()
     category_reps = category_reps.numpy()
@@ -148,8 +313,8 @@ def main():
     color_map = {cat: tab20[i % 20] for i, cat in enumerate(unique_colors)}
     point_colors = [color_map[c] for c in cat_colors]
 
-    # t-SNE
-    tsne = TSNE(n_components=2, random_state=1234)
+    # t-SNE (qualitative only; parameters in TSNE_PARAMS)
+    tsne = TSNE(**TSNE_PARAMS)
     tsne_reps = tsne.fit_transform(cat_reps)
     tsne_metalign = tsne.fit_transform(cat_metalign)
     tsne_spose = tsne.fit_transform(cat_spose)
@@ -164,15 +329,14 @@ def main():
         d = np.load(cache_file, allow_pickle=True)
         df_fine = pd.DataFrame({'model': d['fine_model'], 'type': d['fine_type'], 'r2': d['fine_r2']})
         df_coarse = pd.DataFrame({'model': d['coarse_model'], 'type': d['coarse_type'], 'r2': d['coarse_r2']})
+        df_within = pd.DataFrame({'model': d['within_model'], 'type': d['within_type'], 'r2': d['within_r2']})
         df_cka = pd.DataFrame({'model': d['cka_model'], 'type': d['cka_type'], 'cka': d['cka_cka']})
-        for df in [df_fine, df_coarse, df_cka]:
-            df["type"] = df["type"].str.lower()
     else:
-        df_fine, df_coarse, df_cka = compute_metrics()
-        np.savez_compressed(cache_file,
-                           fine_model=df_fine['model'].values, fine_type=df_fine['type'].values, fine_r2=df_fine['r2'].values,
-                           coarse_model=df_coarse['model'].values, coarse_type=df_coarse['type'].values, coarse_r2=df_coarse['r2'].values,
-                           cka_model=df_cka['model'].values, cka_type=df_cka['type'].values, cka_cka=df_cka['cka'].values)
+        df_fine, df_coarse, df_within, df_cka = compute_metrics()
+
+    n_cka = len(df_cka)
+    df_cka = top_up_cka(df_cka)
+    if len(df_cka) != n_cka or not cache_file.exists(): save_cache(cache_file, df_fine, df_coarse, df_within, df_cka)
 
     # Plot: 2 rows x 3 columns
     fig, axes = plt.subplots(2, 3, figsize=(18, 10),
@@ -190,14 +354,16 @@ def main():
         for spine in ax.spines.values():
             spine.set_visible(False)
 
-    # Row 2: bar plots
-    sns.barplot(data=df_cka, x="model", y="cka", hue="type", ax=axes[1, 0], order=ORDER, **bar_kw)
+    # Row 2: bar plots. The CKA panel here shows base and meta; the baseline reference points
+    # and the null band are in the dedicated CKA figure.
+    df_cka_main = df_cka[df_cka["type"].isin(["base", "meta-learned"])]
+    sns.barplot(data=df_cka_main, x="model", y="cka", hue="type", ax=axes[1, 0], order=ORDER, **bar_kw)
     axes[1, 0].set_ylabel("CKA with human similarity embedding")
     axes[1, 0].set_xlabel("")
     axes[1, 0].get_legend().remove()
 
     sns.barplot(data=df_coarse, x="model", y="r2", hue="type", ax=axes[1, 1], order=ORDER, **bar_kw)
-    axes[1, 1].set_ylabel("Coarse-Grained Class Separation")
+    axes[1, 1].set_ylabel("Between-Category Class Separation")
     axes[1, 1].set_xlabel("")
     axes[1, 1].get_legend().remove()
 
@@ -233,6 +399,9 @@ def main():
     Path("figures").mkdir(exist_ok=True)
     for ext in ["png", "pdf", "svg"]:
         plt.savefig(f"figures/geom.{ext}", bbox_inches='tight')
+
+    plot_cka(df_cka)
+    plot_tradeoff(df_coarse, df_within)
 
 if __name__ == "__main__":
     main()

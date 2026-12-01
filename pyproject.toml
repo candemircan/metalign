@@ -17,19 +17,15 @@ dependencies = [
     "tables",
     "vit_prisma @ git+https://github.com/Prisma-Multimodal/ViT-Prisma.git@97dd26fc01dfd856060c4a234b882c6f16836c15",
     "groupBMC @ git+https://github.com/candemircan/group-bayesian-model-comparison.git@a82e59d41c2f8df7bb69d46cbb73e4852b0ccc06",
-    "nilearn",
-    "pycortex"
+    "muon-optimizer @ git+https://github.com/KellerJordan/Muon.git@f98f1cacc0263b04290753e32be8d498c1efc806",
+    "huggingface-hub",
+    "laion-fmri @ git+https://github.com/ViCCo-Group/LAION-fMRI.git@a9db51487c25fc3bded102e1f03d7bc2b5dc3cd1"
 ]
 
 [dependency-groups]
 dev = [
     "pre-commit",
     "ruff",
-    "shiny",
-    "ipdb",
-    "nbclassic",
-    "datalad",
-    "datalad-osf",
 ]
 
 [project.optional-dependencies]

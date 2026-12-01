@@ -1,4 +1,3 @@
-import pickle
 import string
 from pathlib import Path
 
@@ -6,59 +5,13 @@ import matplotlib.image as mpimg
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from groupBMC import GroupBMC
 from matplotlib.patches import Rectangle
 from matplotlib.ticker import FormatStrFormatter
 
 
-def get_noise_ceilings():
-    # THINGS: find repeated (subject, triplet) pairs, compute entropy of choice distribution
-    _things = pd.read_csv("data/external/THINGS_triplets.csv", sep="\t",
-                          usecols=["subject_id", "image1", "image2", "image3", "choice"])
-    _things["tid"] = _things.groupby(["subject_id", "image1", "image2", "image3"]).ngroup()
-    _tcounts = _things.groupby("tid").size()
-    _rep = _things[_things.tid.isin(_tcounts[_tcounts > 1].index)]
-    _cc = _rep.groupby(["tid", "choice"]).size().unstack(fill_value=0)
-    _probs = _cc.div(_cc.sum(axis=1), axis=0)
-    _ent = -(_probs * np.log(_probs.clip(1e-10))).sum(axis=1)
-    things_nc_r2 = 1 - _ent.mean() / np.log(3)
-
-    # LEVELS: find repeated (participant, sorted triplet) pairs per triplet_type
-    with open("data/external/levels.pkl", "rb") as f:
-        _levels = pickle.load(f)
-    _lrows = []
-    for _pid, _pdata in _levels.items():
-        for _t in _pdata:
-            if _t.get("exp_trial_type") != "exp_trial": continue
-            _imgs = tuple(sorted([_t["image1Path"], _t["image2Path"], _t["image3Path"]]))
-            _lrows.append((_pid, _imgs, _t["selected_image"], _t.get("triplet_type", "unknown")))
-    _ldf = pd.DataFrame(_lrows, columns=["pid", "triplet", "selected", "triplet_type"])
-
-    _levels_nc = {}
-    for _tt in ["within_class", "between_class", "class_border", "all"]:
-        _sub = _ldf if _tt == "all" else _ldf[_ldf.triplet_type == _tt]
-        _sub = _sub.copy()
-        _sub["tid"] = _sub.groupby(["pid", "triplet"]).ngroup()
-        _tc = _sub.groupby("tid").size()
-        _rep_sub = _sub[_sub.tid.isin(_tc[_tc > 1].index)]
-        if len(_rep_sub) == 0:
-            _levels_nc[_tt] = np.nan
-            continue
-        _cc = _rep_sub.groupby(["tid", "selected"]).size().unstack(fill_value=0)
-        _p = _cc.div(_cc.sum(axis=1), axis=0)
-        _e = -(_p * np.log(_p.clip(1e-10))).sum(axis=1)
-        _levels_nc[_tt] = 1 - _e.mean() / np.log(3)
-
-    return {
-        ("things", "all"): things_nc_r2,
-        ("levels", "within_class"): _levels_nc["within_class"],
-        ("levels", "between_class"): _levels_nc["between_class"],
-        ("levels", "class_border"): _levels_nc["class_border"],
-        ("levels", "all"): _levels_nc["all"],
-    }
-
 def get_summary_data():
     backbone_map = {'clip': 'CLIP', 'dinov3': 'DINOv3', 'mae': 'MAE', 'siglip2': 'SigLIP2'}
-    backbones = list(backbone_map.keys())
     eval_paths = {
         "things": ("data/evals/thingso1o", 3),
         "levels": ("data/evals/levelso1o", 3),
@@ -66,44 +19,44 @@ def get_summary_data():
         "categorylearning": ("data/evals/categorylearning", 2),
     }
 
+    def _by_subset(_df, _col, _null):
+        "McFadden's R2 (mean, sem) for one model column, overall and per triplet_type"
+        _r2 = 1 - _df[_col].values / _null
+        _sub = {"all": _r2}
+        if "triplet_type" in _df.columns:
+            for _tt, _idx in _df.groupby("triplet_type").groups.items():
+                _sub[_tt] = _r2[_idx.values if hasattr(_idx, 'values') else np.array(_idx)]
+        return {_k: (_v.mean(), _v.std() / np.sqrt(len(_v))) for _k, _v in _sub.items()}
+
+    def _pxp(_df, _mt_df):
+        "PXP of meta-learned in one group comparison with base and multitask on per-participant NLL, overall and per triplet_type"
+        _out = {}
+        for _k in ["all"] + (sorted(_df.triplet_type.unique()) if "triplet_type" in _df.columns else []):
+            _a, _b = (_df, _mt_df) if _k == "all" else (_df[_df.triplet_type == _k], _mt_df[_mt_df.triplet_type == _k])
+            _nll = _a.groupby("participant_id")[["base_nll", "meta_nll"]].sum().join(_b.groupby("participant_id").meta_nll.sum().rename("mt_nll"))
+            _out[_k] = GroupBMC(-_nll[["base_nll", "mt_nll", "meta_nll"]].values.T).get_result().protected_exceedance_probability[2]
+        return _out
+
     rows = []
     for _dataset, (_dir, _n_choices) in eval_paths.items():
         _null_nll = np.log(_n_choices)
-        for _bb in backbones:
-            _path = Path(f"{_dir}/main_{_bb}_trials.h5")
-            if not _path.exists(): continue
-            _df = pd.read_hdf(_path, "trials")
-            _base_r2 = 1 - _df.base_nll.values / _null_nll
-            _meta_r2 = 1 - _df.meta_nll.values / _null_nll
-            
-            def _summarise(_b, _m):
-                _n = len(_b)
-                return dict(n=_n, base_r2_mean=_b.mean(), base_r2_sem=_b.std() / np.sqrt(_n),
-                            meta_r2_mean=_m.mean(), meta_r2_sem=_m.std() / np.sqrt(_n))
-
-            if "triplet_type" in _df.columns:
-                for _tt, _idx in _df.groupby("triplet_type").groups.items():
-                    _idx = _idx.values if hasattr(_idx, 'values') else np.array(_idx)
-                    rows.append(dict(dataset=_dataset, backbone=backbone_map[_bb], subset=_tt,
-                                     **_summarise(_base_r2[_idx], _meta_r2[_idx])))
-            rows.append(dict(dataset=_dataset, backbone=backbone_map[_bb], subset="all",
-                             **_summarise(_base_r2, _meta_r2)))
+        for _bb, _label in backbone_map.items():
+            _main = Path(f"{_dir}/main_{_bb}_trials.h5")
+            if not _main.exists(): continue
+            _df = pd.read_hdf(_main, "trials")
+            _base, _meta = _by_subset(_df, "base_nll", _null_nll), _by_subset(_df, "meta_nll", _null_nll)
+            _mt_df = pd.read_hdf(f"{_dir}/tefull_{_bb}_trials.h5", "trials")                                    # non-episodic multitask control
+            _mt, _p = _by_subset(_mt_df, "meta_nll", _null_nll), _pxp(_df, _mt_df)
+            for _subset, (_bm, _bs) in _base.items():
+                _mm, _ms = _meta[_subset]
+                _row = dict(dataset=_dataset, backbone=_label, subset=_subset,
+                            base_r2_mean=_bm, base_r2_sem=_bs, meta_r2_mean=_mm, meta_r2_sem=_ms, meta_pxp=_p[_subset])
+                _row["multitask_r2_mean"], _row["multitask_r2_sem"] = _mt[_subset]
+                rows.append(_row)
     return pd.DataFrame(rows)
-
-def get_all_stats():
-    _o1o = pd.read_csv("data/evals/o1o_stats.csv")
-    _o1o = _o1o[(_o1o.comparison == "meta_vs_base") & (_o1o.experiment == "main")].reset_index(drop=True)
-    _rl = pd.read_csv("data/evals/rewardlearning/stats.csv")
-    _rl = _rl[(_rl.comparison == "meta_vs_base") & (_rl.experiment == "main")].reset_index(drop=True)
-    _rl["dataset"], _rl["subset"] = "rewardlearning", "all"
-    _cl = pd.read_csv("data/evals/categorylearning/stats.csv")
-    _cl = _cl[(_cl.comparison == "meta_vs_base") & (_cl.experiment == "main")].reset_index(drop=True)
-    _cl["dataset"], _cl["subset"] = "categorylearning", "all"
-    return pd.concat([_o1o, _rl, _cl], ignore_index=True)
 
 def _add_img(ax, path, bounds):
     """Add image to ax using inset_axes with bounds [x, y, w, h] in axes coords."""
-    if not path.exists(): return
     _imax = ax.inset_axes(bounds, transform=ax.transAxes)
     _imax.imshow(mpimg.imread(path)); _imax.set_axis_off()
 
@@ -149,57 +102,37 @@ def draw_reward_schematic(ax, things_dir, sel_color):
     ax.text(10.7, 1.5, "8", ha='center', va='center', fontsize=18, fontweight='bold', color='grey')
 
 
-def plot_r2_bar(summary, stats, dataset, subset, ax, title, noise_ceiling=None, show_yticks=True, show_xlabel=True, xlim_pad=0):
-    _w = 0.35
-    _bb_reverse = {'CLIP': 'clip', 'DINOv3': 'dinov3', 'MAE': 'mae', 'SigLIP2': 'siglip2'}
+def plot_r2_bar(summary, dataset, subset, ax, title, show_yticks=True, show_xlabel=True, xlim_pad=0):
+    _w = 0.27
     _colors = [c['color'] for c in plt.rcParams['axes.prop_cycle']]
-    _c_base, _c_meta = _colors[0], _colors[1]
-    _edge_color = "black"
-    
-    _mask = (summary.dataset == dataset) & (summary.subset == subset)
-    _df = summary[_mask].copy()
+
+    _df = summary[(summary.dataset == dataset) & (summary.subset == subset)].copy()
     _bbs = sorted(_df.backbone.unique())
-    _nc = noise_ceiling if (noise_ceiling is not None and not np.isnan(noise_ceiling)) else None
+    _has_mt = "multitask_r2_mean" in _df.columns and _df["multitask_r2_mean"].notna().any()
 
-    _stat_mask = (stats.dataset == dataset) & (stats.subset == subset)
-    _stat_df = stats[_stat_mask].copy()
-    _stat_df["backbone_label"] = _stat_df.backbone.map({v: k for k, v in _bb_reverse.items()})
-
-    _base_means, _base_sems = [], []
-    _meta_means, _meta_sems = [], []
-    _annotations = []
-    for _bb in _bbs:
-        _row = _df[_df.backbone == _bb].iloc[0]
-        _bm, _bs = _row.base_r2_mean, _row.base_r2_sem
-        _mm, _ms = _row.meta_r2_mean, _row.meta_r2_sem
-        if _nc is not None:
-            _bm, _bs = _bm / _nc, _bs / _nc
-            _mm, _ms = _mm / _nc, _ms / _nc
-        _base_means.append(_bm); _base_sems.append(_bs)
-        _meta_means.append(_mm); _meta_sems.append(_ms)
-
-        _srow = _stat_df[_stat_df.backbone_label == _bb]
-        if len(_srow):
-            _pxp_val = _srow.pxp_meta.values[0]
-            _pxp = "PXP>.99" if _pxp_val >= 0.995 else f"PXP={_pxp_val:.2f}"
-            _ann =  _pxp
-            _annotations.append(_ann)
-        else: _annotations.append("")
 
     _y = np.arange(len(_bbs))
-    ax.barh(_y + _w/2, _base_means, _w, xerr=_base_sems, capsize=3, alpha=0.8, color=_c_base, edgecolor=_edge_color, linewidth=1, label="base")
-    ax.barh(_y - _w/2, _meta_means, _w, xerr=_meta_sems, capsize=3, alpha=0.8, color=_c_meta, edgecolor=_edge_color, linewidth=1, label="meta-learned")
+    _models = [("base", _w, _colors[0], "base"), ("meta", -_w, _colors[1], "meta-learned")]
+    if _has_mt: _models.insert(1, ("multitask", 0.0, _colors[7], "multitask"))
+
+    _drawn = {}
+    for _name, _off, _c, _lbl in _models:
+        _m = np.array([_df[_df.backbone == _bb][f"{_name}_r2_mean"].iloc[0] for _bb in _bbs])
+        _e = np.array([_df[_df.backbone == _bb][f"{_name}_r2_sem"].iloc[0] for _bb in _bbs])
+        ax.barh(_y + _off, _m, _w, xerr=_e, capsize=3, alpha=0.8, color=_c, edgecolor="black", linewidth=1, label=_lbl)
+        _drawn[_name] = (_m, _e, _off)
+
+    _m, _e, _off = _drawn["meta"]
+    for _i, _bb in enumerate(_bbs):
+        _p = _df[_df.backbone == _bb]["meta_pxp"].iloc[0]
+        ax.text(_m[_i] + _e[_i] + 0.005, _y[_i] + _off, "PXP>.99" if _p >= 0.995 else f"PXP={_p:.2f}", ha="left", va="center", fontsize=9)
+
     ax.set_yticks(_y)
     ax.set_yticklabels(_bbs if show_yticks else [])
     ax.xaxis.set_major_formatter(FormatStrFormatter('%.2f'))
 
-    for _i, _ann in enumerate(_annotations):
-        if _ann:
-            _bar_right = _meta_means[_i] + _meta_sems[_i] + 0.005
-            ax.text(_bar_right, _y[_i] - _w/2, _ann, ha="left", va="center", fontsize=11)
-
-    if xlim_pad > 0 and _base_means:
-        _max_val = max([x + e for x, e in zip(_base_means, _base_sems)] + [x + e for x, e in zip(_meta_means, _meta_sems)])
+    if xlim_pad > 0 and len(_bbs):
+        _max_val = max((_m + _e).max() for _m, _e, _ in _drawn.values())
         ax.set_xlim(0, _max_val + xlim_pad)
 
     ax.set_title(title, y=.95)
@@ -207,9 +140,7 @@ def plot_r2_bar(summary, stats, dataset, subset, ax, title, noise_ceiling=None, 
     return _bbs
 
 def main():
-    noise_ceilings = get_noise_ceilings()
     trial_summary = get_summary_data()
-    all_stats = get_all_stats()
     sel_color = [c['color'] for c in plt.rcParams['axes.prop_cycle']][4]
     things_dir = Path("data/external/THINGSplus")
     
@@ -233,8 +164,7 @@ def main():
         gs_img = gs_top[0, col].subgridspec(1, len(imgs), wspace=0.05)
         for j, img_path in enumerate(imgs):
             ax_img = fig.add_subplot(gs_img[0, j])
-            if (things_dir / img_path).exists():
-                ax_img.imshow(mpimg.imread(things_dir / img_path))
+            ax_img.imshow(mpimg.imread(things_dir / img_path))
             ax_img.set_axis_off()
             if j == sel:
                 ax_img.add_patch(Rectangle((0, 0), 1, 1, linewidth=5, edgecolor=sel_color, facecolor="none", transform=ax_img.transAxes, clip_on=False))
@@ -242,11 +172,11 @@ def main():
                 ax_img.text(-0.25 if col == 0 else -0.1, 1.1, string.ascii_uppercase[col], transform=ax_img.transAxes, fontsize=18, fontweight='bold', va='top', ha='right')
 
         ax = fig.add_subplot(gs_top[1, col])
-        plot_r2_bar(trial_summary, all_stats, ds, sub, ax, title, noise_ceiling=noise_ceilings.get((ds, sub)), show_yticks=(col == 0), xlim_pad=0.1)
+        plot_r2_bar(trial_summary, ds, sub, ax, title, show_yticks=(col == 0), xlim_pad=0.1)
         if col == 0: _first_ax = ax
 
     handles, labels = _first_ax.get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.53, .93), ncol=2, frameon=False)
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.53, .93), ncol=3, frameon=False)
 
     gs_bot = gs_outer[1].subgridspec(1, 4, wspace=0.2, width_ratios=[1, 2, 1, 2])
     for i, (col, draw_fn, title) in enumerate([(0, draw_category_schematic, "Category Learning"), (2, draw_reward_schematic, "Reward Learning")]):
@@ -257,7 +187,7 @@ def main():
 
     for i, (ds, sub, title) in enumerate([("categorylearning", "all", "Category Learning"), ("rewardlearning", "all", "Reward Learning")]):
         ax = fig.add_subplot(gs_bot[0, i * 2 + 1])
-        plot_r2_bar(trial_summary, all_stats, ds, sub, ax, "", show_yticks=False, xlim_pad=0.05)
+        plot_r2_bar(trial_summary, ds, sub, ax, "", show_yticks=False, xlim_pad=0.05)
 
     fig.tight_layout(rect=[0, 0, 1, 0.95])
     fig.savefig("figures/evals.png", dpi=300, bbox_inches='tight')

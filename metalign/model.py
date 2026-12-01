@@ -1,8 +1,9 @@
 """
 transformer and transformer parts for meta-learning as well as some baselines
 """
-__all__ = ["MetaLearnerConfig", "get_model", "Transformer", "LSTM", "StaticLinear",
-           "TransformerBlock", "SelfAttention", "MLP", "RotaryPositionalEmbeddings"]
+__all__ = ["MetaLearnerConfig", "get_model", "Transformer", "LSTM", "StaticLinear", "RankLimited", "TaskEmbed",
+           "TransformerBlock", "SelfAttention", "MLP", "RotaryPositionalEmbeddings",
+           "LinearBaseline", "NearestConcept", "SaeDirect"]
 
 from dataclasses import dataclass
 from typing import Optional
@@ -12,6 +13,8 @@ from einops.layers.torch import Rearrange
 from fastcore.script import call_parse
 from torch import nn
 from torch.nn import functional as F
+
+from .baselines import LinearBaseline, NearestConcept, SaeDirect
 
 
 @dataclass
@@ -34,6 +37,7 @@ class MetaLearnerConfig:
     mag_std:float = 1.0  # std of magnitudes from training data
     no_embed:bool = False  # if True, backbone features pass through unchanged; only prev magnitude is projected (1 -> x_sz) and added
     num_dims:int = 1       # output dims for StaticLinear heads; 1 for sequence models
+    task_sz:int = 0        # RankLimited readout rank; 0 means full rank (= x_sz)
     model_type:str = "transformer"  # stored in checkpoint for correct class restoration
 
 
@@ -226,18 +230,64 @@ class StaticLinear(nn.Module):
         return loss, torch.exp(0.5 * self.log_var_ce), torch.exp(0.5 * self.log_var_mse)
 
     def encode(self, x:torch.Tensor) -> torch.Tensor:
-        """Extract representations (n_images, x_sz)."""
-        return self.ln_f(self.proj(x))
+        """Extract representations (n_images, x_sz).
+
+        Cut at the same point as the meta-learner, whose `encode` returns the projection output
+        upstream of every LayerNorm.
+        """
+        return self.proj(x)
 
     def forward(self, x:torch.Tensor, y_magnitude:torch.Tensor|None = None) -> tuple[torch.Tensor, torch.Tensor]:
         x = self.ln_f(self.proj(x))
         return self.head_binary(x), self.head_magnitude(x)
 
 
+class RankLimited(StaticLinear):
+    """StaticLinear whose per-function heads share a rank-`task_sz` bottleneck.
+
+    Both heads read from one shared `U (x_sz, task_sz)`, then a per-head `E (num_dims, task_sz)`, so each
+    composed head is `E Uᵀ` with rank <= `task_sz`. `task_sz = x_sz` recovers the full-rank readout.
+    """
+    def __init__(self, c:MetaLearnerConfig):
+        super().__init__(c)
+        ts = c.task_sz or c.x_sz
+        self.shared         = nn.Linear(c.x_sz, ts, bias=False)
+        self.head_binary    = nn.Linear(ts, c.num_dims, bias=c.logit_bias)
+        self.head_magnitude = nn.Linear(ts, c.num_dims, bias=c.logit_bias)
+
+    def forward(self, x:torch.Tensor, y_magnitude:torch.Tensor|None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        z = self.shared(self.ln_f(self.proj(x)))
+        return self.head_binary(z), self.head_magnitude(z)
+
+
+class TaskEmbed(StaticLinear):
+    """StaticLinear with a factored, task-embedding readout and no readout LayerNorm.
+
+    Each task has a learned embedding of size `task_sz` (the rows of `head_*`); a per-head shared map `read_*`
+    scores the projection against it, so the logit for task t is `read(proj(x)) · e_t`. No LayerNorm on the
+    readout, so the projection is scored at full rank. `task_sz = x_sz` (task_sz=0) recovers a full-rank readout.
+    """
+    def __init__(self, c:MetaLearnerConfig):
+        super().__init__(c)
+        ts = c.task_sz or c.x_sz
+        del self.ln_f
+        self.read_binary    = nn.Linear(c.x_sz, ts, bias=False)
+        self.read_magnitude = nn.Linear(c.x_sz, ts, bias=False)
+        self.head_binary    = nn.Linear(ts, c.num_dims, bias=c.logit_bias)
+        self.head_magnitude = nn.Linear(ts, c.num_dims, bias=c.logit_bias)
+
+    def forward(self, x:torch.Tensor, y_magnitude:torch.Tensor|None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        p = self.proj(x)
+        return self.head_binary(self.read_binary(p)), self.head_magnitude(self.read_magnitude(p))
+
+
 def get_model(c:MetaLearnerConfig) -> nn.Module:
     """Instantiate the right model class from a MetaLearnerConfig."""
     model_type = getattr(c, 'model_type', 'transformer')
-    return {"transformer": Transformer, "lstm": LSTM, "static_linear": StaticLinear}[model_type](c)
+    return {"transformer": Transformer, "lstm": LSTM, "static_linear": StaticLinear, "rank_limited": RankLimited,
+            "task_embed": TaskEmbed,
+            "probe": LinearBaseline, "randproj": LinearBaseline, "pca": LinearBaseline,
+            "whiten": LinearBaseline, "nearestconcept": NearestConcept, "saedirect": SaeDirect}[model_type](c)
 
 
 # The below code is taken from torchtune and modified
@@ -279,8 +329,6 @@ class RotaryPositionalEmbeddings(nn.Module):
         self.max_seq_len = max_seq_len
         self.rope_init()
 
-    # TODO: delete this once all our recipes are moved off of FSDP1 since we
-    # no longer need to explicitly name our param init method reset_parameters
     def reset_parameters(self):
         self.rope_init()
 
@@ -454,6 +502,37 @@ def main():
     assert isinstance(get_model(c), Transformer)
     assert isinstance(get_model(c_lstm), LSTM)
     assert isinstance(get_model(c_sl), StaticLinear)
+
+    # RankLimited test: both heads share a rank-task_sz bottleneck. num_dims > task_sz so the rank is binding.
+    ts, nd = 8, 20
+    c_rl = MetaLearnerConfig(x_sz=512, num_dims=nd, task_sz=ts, model_type="rank_limited")
+    model_rl = RankLimited(c_rl)
+    x_rl = torch.randn(bs, 512)
+    b_rl, m_rl = model_rl(x_rl)
+    assert b_rl.shape == (bs, nd) and m_rl.shape == (bs, nd)
+    assert model_rl.encode(x_rl).shape == (bs, 512)
+    W_eff = model_rl.head_binary.weight @ model_rl.shared.weight  # composed head E Uᵀ, (num_dims, x_sz)
+    assert torch.linalg.matrix_rank(W_eff) <= ts, torch.linalg.matrix_rank(W_eff)
+    assert isinstance(get_model(c_rl), RankLimited)
+
+    # task_sz = x_sz (task_sz=0) is full rank: output shape and head param count match StaticLinear, up to the U factorisation
+    c_rf = MetaLearnerConfig(x_sz=512, num_dims=nd, task_sz=0, model_type="rank_limited")
+    c_sl_nd = MetaLearnerConfig(x_sz=512, num_dims=nd, model_type="static_linear")
+    assert RankLimited(c_rf)(x_rl)[0].shape == (bs, nd)
+    assert RankLimited(c_rf).head_binary.weight.numel() == StaticLinear(c_sl_nd).head_binary.weight.numel()
+
+    # TaskEmbed test: factored task-embedding readout, no LayerNorm, encode = projection scored at rank <= task_sz.
+    c_te = MetaLearnerConfig(x_sz=512, num_dims=nd, task_sz=ts, model_type="task_embed")
+    model_te = TaskEmbed(c_te)
+    b_te, m_te = model_te(x_rl)
+    assert b_te.shape == (bs, nd) and m_te.shape == (bs, nd)
+    assert model_te.encode(x_rl).shape == (bs, 512)
+    assert not hasattr(model_te, "ln_f")
+    W_te = model_te.head_binary.weight @ model_te.read_binary.weight  # composed head, (num_dims, x_sz)
+    assert torch.linalg.matrix_rank(W_te) <= ts, torch.linalg.matrix_rank(W_te)
+    assert isinstance(get_model(c_te), TaskEmbed)
+    c_tef = MetaLearnerConfig(x_sz=512, num_dims=nd, task_sz=0, model_type="task_embed")  # full rank
+    assert TaskEmbed(c_tef)(x_rl)[0].shape == (bs, nd)
 
     # uncertainty weighting test (Kendall et al.)
     loss_ce = torch.tensor(0.5)

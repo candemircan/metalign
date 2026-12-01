@@ -5,18 +5,18 @@ backbones=$(jq -r 'to_entries[0].value | keys[]' "data/checkpoints/best_models.j
 
 eval_types=("$@")
 if [ ${#eval_types[@]} -eq 0 ]; then
-    eval_types=("levelso1o" "thingso1o" "rewardlearning" "categorylearning" "brain" "icl")
+    eval_types=("levelso1o" "thingso1o" "rewardlearning" "categorylearning" "icl")
 fi
 
 for eval_type in "${eval_types[@]}"; do
-    if [ "$eval_type" = "brain" ]; then
-        # Brain eval only uses these 4 experiments + participants 1-3
-        brain_exps=("main" "raw" "midsae" "static_linear")
-        for experiment in "${brain_exps[@]}"; do
+    if [ "$eval_type" = "brainrsa" ]; then
+        # one job per dataset x backbone x ncsnr threshold; LAION-fMRI runs through bin/laion_rsa.slurm
+        SETUPS=${BRAINRSA_SETUPS:-"base,tefull,main,dinosae,pca,whiten,randproj"}
+        for dataset in things; do
             for backbone in $backbones; do
-                for par in 1 2 3; do
-                    job_name="brain_${experiment}_${backbone}_p${par}"
-                    sbatch --job-name="$job_name" bin/eval.slurm "$eval_type" "$experiment" "$backbone" "$par"
+                for th in 0.1005 0.1429 0.2294; do
+                    job_name="brainrsa_${dataset}_${backbone}_th${th}"
+                    sbatch --job-name="$job_name" bin/eval.slurm "$eval_type" "$dataset" "$backbone" "$th" "max" "$SETUPS"
                 done
             done
         done

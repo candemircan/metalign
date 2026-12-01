@@ -38,7 +38,7 @@ def _extract_and_save(model, dl, save_path, device):
 
 @call_parse
 def main(
-    dataset: Param(help="Dataset to use", choices=['things', 'thingsplus', 'coco', 'levels']),
+    dataset: Param(help="Dataset to use", choices=['things', 'thingsplus', 'coco', 'levels', 'laion']),
     repo_id: str, # Repository ID on the Hub (e.g., "timm/vit_base_patch16_224")
     batch_size: int = 512, # Batch size for feature extraction
     force: bool = False, # Overwrite existing files if True

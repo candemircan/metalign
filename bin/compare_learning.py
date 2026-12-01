@@ -1,28 +1,37 @@
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from groupBMC import GroupBMC
 from scipy.stats import wilcoxon
 
 
-def run_bmc(df, col1='base_nll', col2='meta_nll'):
-    "Run Group Bayesian Model Comparison between two models"
+def run_bmc(df, col1='base_nll', col2='meta_nll', null_nll=np.log(2)):
+    "Group Bayesian Model Comparison, McFadden's R2, and per-participant Wilcoxon between two models"
     p_df = df.groupby('participant_id')[[col1, col2]].sum()
+    p_r2 = 1 - df.groupby('participant_id')[[col1, col2]].mean() / null_nll   # McFadden's R2 per participant
     L = -p_df[[col1, col2]].values.T
 
     bmc = GroupBMC(L)
     res = bmc.get_result()
 
-    _, p_wilcoxon = wilcoxon(p_df[col2], p_df[col1])
-
+    n1, n2 = col1.replace("_nll",""), col2.replace("_nll","")
+    stat_wilcoxon, p_wilcoxon = wilcoxon(p_df[col2], p_df[col1])
     return {
         f'{col1}_total': p_df[col1].sum(),
         f'{col2}_total': p_df[col2].sum(),
+        f'r2_{n1}': p_r2[col1].mean(),
+        f'r2_{n2}': p_r2[col2].mean(),
+        'r2_diff': (p_r2[col2] - p_r2[col1]).mean(),
+        'r2_diff_sem': (p_r2[col2] - p_r2[col1]).std(ddof=1) / np.sqrt(len(p_r2)),
+        'n_participants': len(p_r2),
+        f'n_{n2}_better': int((p_df[col2] < p_df[col1]).sum()),
+        'wilcoxon_stat': stat_wilcoxon,
         'wilcoxon_p': p_wilcoxon,
-        f'freq_{col1.replace("_nll","")}': res.frequency_mean[0],
-        f'freq_{col2.replace("_nll","")}': res.frequency_mean[1],
-        f'pxp_{col1.replace("_nll","")}': res.protected_exceedance_probability[0],
-        f'pxp_{col2.replace("_nll","")}': res.protected_exceedance_probability[1]
+        f'freq_{n1}': res.frequency_mean[0],
+        f'freq_{n2}': res.frequency_mean[1],
+        f'pxp_{n1}': res.protected_exceedance_probability[0],
+        f'pxp_{n2}': res.protected_exceedance_probability[1]
     }
 
 def compare_one(h5_path):
@@ -67,3 +76,9 @@ if __name__ == "__main__":
         stats_df.to_csv(out, index=False)
         print(f"\nSaved combined stats to {out}")
         print(stats_df.to_string(index=False))
+
+        # Catalogue of absent effects: meta-vs-base cases where meta does not clearly win
+        absent = stats_df[(stats_df.comparison == 'meta_vs_base') & ((stats_df.pxp_meta < 0.95) | (stats_df.r2_diff <= 0))]
+        print("Absent/weak meta-vs-base effects:")
+        cols = ['experiment', 'backbone', 'r2_base', 'r2_meta', 'r2_diff', 'pxp_meta', 'wilcoxon_p']
+        print(absent[cols].to_string(index=False) if len(absent) else "  none")

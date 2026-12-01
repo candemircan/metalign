@@ -147,15 +147,20 @@ checklink/cookies.txt
 # Quarto
 .quarto
 
-
+data/
 data/external/
-playground*
+data/evals/**/*.h5
+data/evals/**/*.npy
+data/checkpoints/**/*.pt
+data/backbone_reps/**/*.h5
+data/sae/**/*.h5
+data/sae/**/*.npy
+data/cache/**/*.npz
 logs/**
 example*
 !data/base_config.toml
 !data/base_notmeta_config.toml
 !data/backbone_reps/backbones.json
-.github/instructions
 wandb
 /.quarto/
 .jupyter_cache
@@ -165,13 +170,7 @@ bin/matplotlibrc
 *png
 *pdf
 *svg
-!figures/*.png
-!figures/*.pdf
-!figures/*.svg
 *sif
 plot_fig*
 bin/get_checkpoints.sh
-.claude
-.gemini
-AGENTS.md
-CLAUDE.md
+paper

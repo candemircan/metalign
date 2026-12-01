@@ -8,6 +8,7 @@ import torch
 import wandb
 from fastcore.script import Param, bool_arg, call_parse
 from fastcore.utils import dict2obj
+from muon import SingleDeviceMuon
 from schedulefree import AdamWScheduleFree
 from torch.amp import autocast
 from torch.nn import functional as F
@@ -52,6 +53,8 @@ def main(
     train_features: str = "coco_train_sae-top_k-64-cls_only-layer_11-hook_resid_post",  # features for training data. the name must match data/sae/{train_features}.h5
     eval_features: str = "coco_eval_sae-top_k-64-cls_only-layer_11-hook_resid_post",  # features for eval data. the name must match data/sae/{eval_features}.h5
     min_nonzero: int = 120,  # minimum number of non-zero activations per column to keep it in the final array
+    n_task_dims: int = None,  # subsample the training task dimensions to this many, seed-reproducible; None keeps all
+    dim_seed: int = 0,  # seed for task-dimension subsampling
     tags: Param(help="tags to use for the run. If empty, no tags are used.", type=str, nargs="*") = [],
     early_stopping_patience: int = 10, # number of evaluation intervals to wait for improvement before stopping
     early_stopping_min_delta: float = 0.001, # minimum change in evaluation loss to be considered an improvement
@@ -59,6 +62,9 @@ def main(
     early_stopping_acc_threshold: float = 0.6, # early stopping max_steps is only applied after eval accuracy exceeds this threshold
     no_embed: bool_arg = False,  # if True, skip linear embed; backbone features pass through unchanged, only prev magnitude projected (1 -> x_sz) and added
     model_type: str = "transformer",  # model architecture: "transformer", "lstm", or "static_linear"
+    task_sz: int = 0,  # RankLimited readout rank bottleneck; 0 means full rank (= x_sz). ignored by other model types
+    muon: bool_arg = False,  # if True, optimise the embed projection weight with Muon and everything else with AdamWScheduleFree
+    muon_lr: float = 0.02,  # learning rate for the Muon optimizer when muon=True
 ):
     """
     train a meta-learning transformer model over function learning tasks.
@@ -102,7 +108,7 @@ def main(
     train_features_path = Path(f"data/backbone_reps/{args.train_features}.h5") if "raw" in args.train_features else Path(f"data/sae/{args.train_features}.h5")
     eval_features_path = Path(f"data/backbone_reps/{args.eval_features}.h5") if "raw" in args.eval_features else Path(f"data/sae/{args.eval_features}.h5")
 
-    is_static_linear = args.model_type == "static_linear"
+    is_static_linear = args.model_type in ("static_linear", "rank_limited", "task_embed")
 
     if is_static_linear:
         Y_train, col_indices = h5_to_np(train_features_path, min_nonzero=args.min_nonzero, return_col_indices=True)
@@ -127,6 +133,7 @@ def main(
         train_episode_dataset = FunctionDataset(
             inputs=train_inputs, features_path=train_features_path,
             seq_len=args.sl, min_nonzero=args.min_nonzero,
+            n_task_dims=args.n_task_dims, dim_seed=args.dim_seed,
         )
         is_sparse = train_episode_dataset.is_sparse
 
@@ -144,6 +151,7 @@ def main(
             inputs=eval_inputs, features_path=eval_features_path,
             seq_len=args.sl, min_nonzero=args.min_nonzero,
             episodes_per_dim=args.eval_episodes_per_dim,
+            dim_seed=args.dim_seed,
         )
 
     if ddp_rank == 0: print(f"Magnitude std: {mag_std:.4f} (sparse={is_sparse})")
@@ -169,7 +177,7 @@ def main(
         act=args.act, bias=args.bias, logit_bias=args.logit_bias,
         attn_drop=args.attn_drop, sl=args.sl, use_mlp=args.use_mlp,
         mag_std=mag_std, no_embed=args.no_embed,
-        num_dims=num_dims, model_type=args.model_type,
+        num_dims=num_dims, model_type=args.model_type, task_sz=args.task_sz,
     )
 
     model = get_model(config)
@@ -179,12 +187,26 @@ def main(
 
 
     # Exclude initial embedding from weight decay (match 'embed.' anywhere to handle DDP/compile prefixes)
-    embed_params = [p for n, p in model.named_parameters() if 'embed.' in n]
-    other_params = [p for n, p in model.named_parameters() if 'embed.' not in n]
-    optimizer = AdamWScheduleFree([
-        {'params': embed_params, 'weight_decay': 0.0},
-        {'params': other_params, 'weight_decay': args.weight_decay}
-    ], lr=args.lr, warmup_steps=args.warmup_steps)
+    if args.muon:
+        # Muon on the projection weight matrix only; its 1-D bias stays on AdamW at wd=0.
+        muon_params  = [p for n, p in model.named_parameters() if 'embed.' in n and p.ndim >= 2]
+        embed_bias   = [p for n, p in model.named_parameters() if 'embed.' in n and p.ndim <  2]
+        other_params = [p for n, p in model.named_parameters() if 'embed.' not in n]
+        assert muon_params, "muon=True but no 2-D embed weight to route to Muon"
+        muon_ids  = {id(p) for p in muon_params}
+        adamw_ids = {id(p) for p in embed_bias + other_params}
+        assert muon_ids.isdisjoint(adamw_ids) and muon_ids | adamw_ids == {id(p) for p in model.parameters()}
+        adamw_groups = ([{'params': embed_bias, 'weight_decay': 0.0}] if embed_bias else []) + [{'params': other_params, 'weight_decay': args.weight_decay}]
+        optimizer = AdamWScheduleFree(adamw_groups, lr=args.lr, warmup_steps=args.warmup_steps)
+        muon_optimizer = SingleDeviceMuon(muon_params, lr=args.muon_lr)
+    else:
+        embed_params = [p for n, p in model.named_parameters() if 'embed.' in n]
+        other_params = [p for n, p in model.named_parameters() if 'embed.' not in n]
+        optimizer = AdamWScheduleFree([
+            {'params': embed_params, 'weight_decay': 0.0},
+            {'params': other_params, 'weight_decay': args.weight_decay}
+        ], lr=args.lr, warmup_steps=args.warmup_steps)
+        muon_optimizer = None
 
     best_eval_score = float('-inf')
     early_stopping_counter = 0
@@ -240,9 +262,11 @@ def main(
             loss, sigma_ce, sigma_mse = model.module.compute_loss(loss_binary, loss_magnitude)
 
         optimizer.zero_grad()
+        if muon_optimizer is not None: muon_optimizer.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
+        if muon_optimizer is not None: muon_optimizer.step()
 
         accumulated_train_loss += loss.item()
         accumulated_train_loss_binary += loss_binary.item()

@@ -23,13 +23,6 @@ if command -v nvidia-smi >/dev/null 2>&1; then
     uv sync --extra cuda
 fi
 
-if command -v git-annex >/dev/null 2>&1; then
-    echo "git-annex is already installed."
-else
-    echo "git-annex not found. Installing via uv tool..."
-    uv tool install git-annex
-fi
-
 uv run pre-commit install
 uv run pre-commit run --all-files
 
